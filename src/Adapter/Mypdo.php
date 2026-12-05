@@ -39,7 +39,8 @@ class Mypdo extends Database implements AdapterInterface, DatabaseInterface {
     public function __construct($dsn) {
         $this->_dsnParsed = $dsn;
         if (!class_exists('PDO')) {
-            return $this->_setLastError("-1", "PDO extension is not loaded", "PDO");
+            $this->_failConnection("-1", "PDO extension is not loaded", "PDO");
+            return;
         }
 
         $connectionString = isset($dsn['path']) ? (string)$dsn['path'] : '';
@@ -72,10 +73,12 @@ class Mypdo extends Database implements AdapterInterface, DatabaseInterface {
             }
         } catch (PDOException $e) {
             $this->link = null;
-            return $this->_setLastError($e->getCode(), $e->getMessage(), 'new PDO');
+            $this->_failConnection($e->getCode(), $e->getMessage(), 'new PDO');
+            return;
         } catch (Exception $e) {
             $this->link = null;
-            return $this->_setLastError(-1, $e->getMessage(), 'new PDO');
+            $this->_failConnection(-1, $e->getMessage(), 'new PDO');
+            return;
         }
 
         $this->_applySqlMode($dsn);
@@ -89,6 +92,9 @@ class Mypdo extends Database implements AdapterInterface, DatabaseInterface {
      * @param array $dsn
      */
     private function _applySqlMode($dsn) {
+        if (!$this->link) {
+            return;
+        }
         if (array_key_exists('sql_mode', $dsn)) {
             $mode = $dsn['sql_mode'];
             if ($mode === null || $mode === false || $mode === '' || $mode === '0' || strtolower((string)$mode) === 'off') {
@@ -128,7 +134,7 @@ class Mypdo extends Database implements AdapterInterface, DatabaseInterface {
             }
             return $this->link->quote((string)$s);
         } else {
-            return "`" . str_replace('`', '``', $s) . "`";
+            return "`" . str_replace('`', '``', (string)$s) . "`";
         }
     }
 
@@ -136,8 +142,11 @@ class Mypdo extends Database implements AdapterInterface, DatabaseInterface {
      * {@inheritdoc}
      */
     protected function _performTransaction($parameters = null) {
+        if (!$this->link) {
+            return $this->_noConnection('START TRANSACTION');
+        }
         try {
-            return $this->link ? $this->link->beginTransaction() : false;
+            return $this->link->beginTransaction();
         } catch (\Throwable $e) {
             return $this->_setLastError($e->getCode(), $e->getMessage(), 'START TRANSACTION');
         }
@@ -147,8 +156,11 @@ class Mypdo extends Database implements AdapterInterface, DatabaseInterface {
      * {@inheritdoc}
      */
     protected function _performCommit() {
+        if (!$this->link) {
+            return $this->_noConnection('COMMIT');
+        }
         try {
-            return $this->link ? $this->link->commit() : false;
+            return $this->link->commit();
         } catch (\Throwable $e) {
             return $this->_setLastError($e->getCode(), $e->getMessage(), 'COMMIT');
         }
@@ -158,8 +170,11 @@ class Mypdo extends Database implements AdapterInterface, DatabaseInterface {
      * {@inheritdoc}
      */
     protected function _performRollback() {
+        if (!$this->link) {
+            return $this->_noConnection('ROLLBACK');
+        }
         try {
-            return $this->link ? $this->link->rollBack() : false;
+            return $this->link->rollBack();
         } catch (\Throwable $e) {
             return $this->_setLastError($e->getCode(), $e->getMessage(), 'ROLLBACK');
         }
@@ -170,6 +185,9 @@ class Mypdo extends Database implements AdapterInterface, DatabaseInterface {
      */
     protected function _performQuery($queryMain) {
         $this->_lastQuery = $queryMain;
+        if (!$this->link) {
+            return $this->_noConnection($queryMain[0] ?? 'query');
+        }
         $this->_expandPlaceholders($queryMain, false);
         try {
             $p = $this->link->query($queryMain[0]);

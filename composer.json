@@ -2,10 +2,23 @@
     "name": "imaginaria/dbsimple",
     "description": "DbSimple: Simplest but powerful interface to work with various relational databases. (C) Dmitry Koterov",
     "type": "library",
-    "license": "MIT",
+    "license": "LGPL-2.1-or-later",
+    "keywords": [
+        "database",
+        "dbsimple",
+        "mysql",
+        "sqlite",
+        "pdo",
+        "mysqli"
+    ],
     "autoload": {
         "psr-4": {
             "DbSimple\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "DbSimple\\Tests\\": "tests/"
         }
     },
     "authors": [
@@ -15,13 +28,23 @@
         }
     ],
     "require": {
-        "php": ">=8.2",
-        "ext-pdo": "*",
-        "ext-mysqli": "*"
+        "php": ">=8.2"
+    },
+    "require-dev": {
+        "phpstan/phpstan": "^2.0",
+        "phpunit/phpunit": "^11.5"
     },
     "suggest": {
+        "ext-pdo": "Required for PDO-based adapters (Mypdo, Litepdo)",
         "ext-pdo_mysql": "Required for the Mypdo adapter",
         "ext-pdo_sqlite": "Required for the Litepdo adapter",
-        "ext-pdo_dblib": "Required for the Dblib adapter"
+        "ext-mysqli": "Required for the Mysqli adapter"
+    },
+    "scripts": {
+        "test": "phpunit",
+        "phpstan": "phpstan analyse --no-progress --memory-limit=512M"
+    },
+    "config": {
+        "sort-packages": true
     }
 }

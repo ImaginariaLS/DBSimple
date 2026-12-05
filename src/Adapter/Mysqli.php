@@ -46,8 +46,9 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
     public function __construct($dsn)
     {
         $this->_dsnParsed = $dsn;
-        if (!is_callable('mysqli_connect')) {
-            return $this->_setLastError('-1', 'MySQLi extension is not loaded', 'mysqli_connect');
+        if (!extension_loaded('mysqli')) {
+            $this->_failConnection('-1', 'MySQLi extension is not loaded', 'mysqli_connect');
+            return;
         }
 
         $host = isset($dsn['host']) ? $dsn['host'] : null;
@@ -68,16 +69,20 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
                 // Host connection
                 $this->link = @mysqli_connect($host, $user, $pass, $db, $port);
             } else {
-                return $this->_setLastError('-1', 'Could not find hostname nor socket in DSN string', 'mysqli_connect');
+                $this->_failConnection('-1', 'Could not find hostname nor socket in DSN string', 'mysqli_connect');
+                return;
             }
         } catch (\Throwable $e) {
             // PHP >= 8.1 throws in the default MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT mode.
             $this->link = null;
-            return $this->_setLastError($e->getCode(), $e->getMessage(), 'mysqli_connect');
+            $this->_failConnection($e->getCode(), $e->getMessage(), 'mysqli_connect');
+            return;
         }
 
         if (!$this->link instanceof \mysqli) {
-            return $this->_setDbError('mysqli_connect()');
+            $this->_setDbError('mysqli_connect()');
+            $this->_captureConnectionError();
+            return;
         }
         $this->_resetLastError();
 
@@ -100,6 +105,9 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
      */
     private function _applySqlMode($dsn)
     {
+        if (!$this->link instanceof \mysqli) {
+            return;
+        }
         if (array_key_exists('sql_mode', $dsn)) {
             $mode = $dsn['sql_mode'];
             if ($mode === null || $mode === false || $mode === '' || $mode === '0' || strtolower((string)$mode) === 'off') {
@@ -129,7 +137,7 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
             }
             return "'" . mysqli_real_escape_string($this->link, (string)$s) . "'";
         } else {
-            return "`" . str_replace('`', '``', $s) . "`";
+            return "`" . str_replace('`', '``', (string)$s) . "`";
         }
     }
 
@@ -157,11 +165,9 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
 
         if (!empty($allFields)) {
             foreach ($allFields as $field) {
-                // PHP 8: mysqli_fetch_fields() returns objects, not arrays.
-                $type = is_object($field) ? (int)$field->type : (int)($field['type'] ?? 0);
-                $name = is_object($field) ? (string)$field->name : (string)($field['name'] ?? '');
-                if (in_array($type, $blobTypes, true)) {
-                    $blobFields[] = $name;
+                // PHP 8.2: mysqli_fetch_fields() returns objects, not arrays.
+                if (in_array((int)$field->type, $blobTypes, true)) {
+                    $blobFields[] = (string)$field->name;
                 }
             }
         }
@@ -186,6 +192,9 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
      */
     protected function _performTransaction($parameters = null)
     {
+        if (!$this->link instanceof \mysqli) {
+            return $this->_noConnection('START TRANSACTION');
+        }
         try {
             return mysqli_begin_transaction($this->link);
         } catch (\Throwable $e) {
@@ -198,6 +207,9 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
      */
     protected function _performCommit()
     {
+        if (!$this->link instanceof \mysqli) {
+            return $this->_noConnection('COMMIT');
+        }
         try {
             return mysqli_commit($this->link);
         } catch (\Throwable $e) {
@@ -210,6 +222,9 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
      */
     protected function _performRollback()
     {
+        if (!$this->link instanceof \mysqli) {
+            return $this->_noConnection('ROLLBACK');
+        }
         try {
             return mysqli_rollback($this->link);
         } catch (\Throwable $e) {
@@ -248,6 +263,9 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
     protected function _performQuery($queryMain)
     {
         $this->_lastQuery = $queryMain;
+        if (!$this->link instanceof \mysqli) {
+            return $this->_noConnection($queryMain[0] ?? 'query');
+        }
         $this->_expandPlaceholders($queryMain, false);
         try {
             $result = mysqli_query($this->link, $queryMain[0]);

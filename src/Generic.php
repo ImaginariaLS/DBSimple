@@ -94,8 +94,6 @@ class Generic {
         'mariadb'  => 'mysqli',
         'sqlite'   => 'litepdo',
         'sqlite3'  => 'litepdo',
-        'mssql'    => 'dblib',
-        'sqlsrv'   => 'dblib',
     );
 
     /**
@@ -115,6 +113,7 @@ class Generic {
      *
      * @param string|array $dsn
      * @return Database|null
+     * @throws \InvalidArgumentException When the DSN scheme has no known adapter.
      */
     public static function connect($dsn) {
         // Load database driver and create its instance.
@@ -125,8 +124,9 @@ class Generic {
 
         $class = self::getAdapterClass($parsed['scheme']);
         if (!class_exists($class)) {
-            trigger_error("Error loading database driver " . ucfirst($parsed['scheme']) . ".", E_USER_ERROR);
-            return null;
+            throw new \InvalidArgumentException(
+                "Unknown database driver: " . $parsed['scheme'] . "."
+            );
         }
 
         $object = new $class($parsed);

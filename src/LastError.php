@@ -44,7 +44,7 @@ abstract class LastError {
             'query' => $query,
             'context' => $context,
         );
-        $this->errmsg = rtrim($msg) . ($context ? " at $context" : "");
+        $this->errmsg = rtrim($msg) . " at $context";
 
         $this->_logQuery("  -- error #" . $code . ": " . preg_replace('/(\r?\n)+/s', ' ', $this->errmsg));
 
@@ -136,7 +136,8 @@ abstract class LastError {
             // situated in ignored places.
             if ($ignoresRe && $next) {
                 // Name of function "inside which" frame was generated.
-                $frameCaller = (isset($next['class']) ? $next['class'] . '::' : '') . (isset($next['function']) ? $next['function'] : '');
+                $frameCaller = (isset($next['class']) ? $next['class'] . '::' : '')
+                    . (string)$next['function'];
                 if (preg_match($ignoresRe, $frameCaller)) {
                     continue;
                 }

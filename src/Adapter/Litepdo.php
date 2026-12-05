@@ -36,12 +36,14 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
     public function __construct($dsn) {
         $this->_dsnParsed = $dsn;
         if (!class_exists('PDO')) {
-            return $this->_setLastError("-1", "PDO extension is not loaded", "PDO");
+            $this->_failConnection("-1", "PDO extension is not loaded", "PDO");
+            return;
         }
 
         $path = isset($dsn['path']) ? (string)$dsn['path'] : '';
         if ($path === '') {
-            return $this->_setLastError(-1, "SQLite database path is empty", "new PDO");
+            $this->_failConnection(-1, "SQLite database path is empty", "new PDO");
+            return;
         }
 
         try {
@@ -51,7 +53,8 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
             ));
         } catch (PDOException $e) {
             $this->link = null;
-            return $this->_setLastError($e->getCode(), $e->getMessage(), 'new PDO');
+            $this->_failConnection($e->getCode(), $e->getMessage(), 'new PDO');
+            return;
         }
 
         // SQLite has no SET NAMES statement; it is always UTF-8.
@@ -91,7 +94,7 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
             }
             return $this->link->quote((string)$s);
         } else {
-            return "`" . str_replace('`', '``', $s) . "`";
+            return "`" . str_replace('`', '``', (string)$s) . "`";
         }
     }
 
@@ -99,8 +102,11 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
      * {@inheritdoc}
      */
     protected function _performTransaction($parameters = null) {
+        if (!$this->link) {
+            return $this->_noConnection('START TRANSACTION');
+        }
         try {
-            return $this->link ? $this->link->beginTransaction() : false;
+            return $this->link->beginTransaction();
         } catch (\Throwable $e) {
             return $this->_setLastError($e->getCode(), $e->getMessage(), 'START TRANSACTION');
         }
@@ -110,8 +116,11 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
      * {@inheritdoc}
      */
     protected function _performCommit() {
+        if (!$this->link) {
+            return $this->_noConnection('COMMIT');
+        }
         try {
-            return $this->link ? $this->link->commit() : false;
+            return $this->link->commit();
         } catch (\Throwable $e) {
             return $this->_setLastError($e->getCode(), $e->getMessage(), 'COMMIT');
         }
@@ -121,8 +130,11 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
      * {@inheritdoc}
      */
     protected function _performRollback() {
+        if (!$this->link) {
+            return $this->_noConnection('ROLLBACK');
+        }
         try {
-            return $this->link ? $this->link->rollBack() : false;
+            return $this->link->rollBack();
         } catch (\Throwable $e) {
             return $this->_setLastError($e->getCode(), $e->getMessage(), 'ROLLBACK');
         }
@@ -133,6 +145,9 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
      */
     protected function _performQuery($queryMain) {
         $this->_lastQuery = $queryMain;
+        if (!$this->link) {
+            return $this->_noConnection($queryMain[0] ?? 'query');
+        }
         $this->_expandPlaceholders($queryMain, false);
         try {
             $p = $this->link->query($queryMain[0]);
@@ -183,7 +198,7 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
                 $m = null;
                 if (preg_match($re, $queryMain[0], $m)) {
                     $queryMain[0] = $m[1] . $this->_fieldList2Count($m[2]) . " AS C" . $m[3];
-                    $tail = (isset($m[4]) ? $m[4] : '') . (isset($m[5]) ? $m[5] : '');
+                    $tail = $m[4] . $m[5];
                     $skipTail = substr_count($tail, '?');
                     if ($skipTail) {
                         array_splice($queryMain, -$skipTail);

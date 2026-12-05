@@ -18,7 +18,7 @@ class SubQuery {
     /**
      * Возвращает сам запрос и добавляет плейсхолдеры в массив переданный по ссылке
      *
-     * @param &array|null - ссылка на массив плейсхолдеров
+     * @param array|null $ph ссылка на массив плейсхолдеров
      * @return string
      */
     public function get(&$ph) {

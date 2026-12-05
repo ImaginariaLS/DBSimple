@@ -6,8 +6,15 @@ DbSimple: Simplest but powerful interface to work with various relational databa
 ## Requirements
 
 - PHP 8.2+
-- `ext-pdo` + `ext-mysqli`
-- One of: `ext-pdo_mysql` (Mypdo), `ext-pdo_sqlite` (Litepdo), `ext-pdo_dblib` (Dblib)
+- `DbSimple\Adapter\Mysqli`: `ext-mysqli`
+- `DbSimple\Adapter\Mypdo`: `ext-pdo` + `ext-pdo_mysql`
+- `DbSimple\Adapter\Litepdo`: `ext-pdo` + `ext-pdo_sqlite`
+
+## Installation
+
+```bash
+composer require imaginaria/dbsimple
+```
 
 ## Adapters
 
@@ -16,7 +23,6 @@ DbSimple: Simplest but powerful interface to work with various relational databa
 | `mysqli://`, `mysql://`, `mariadb://` | `DbSimple\Adapter\Mysqli` |
 | `mypdo://` | `DbSimple\Adapter\Mypdo` |
 | `litepdo://`, `sqlite://` | `DbSimple\Adapter\Litepdo` |
-| `dblib://`, `mssql://` | `DbSimple\Adapter\Dblib` |
 
 ## DSN examples
 
@@ -57,4 +63,32 @@ $page  = $db->selectPage($total, 'SELECT * FROM t ORDER BY id LIMIT ?d, ?d', 0, 
 ```
 
 Query attributes (`-- CACHE: 10m, table.id`, `-- BLOB_OBJ: 1`) and the
-`DBSIMPLE_SKIP` placeholder work as before.
+`DBSIMPLE_SKIP` placeholder work as before. `BLOB_OBJ` is supported by the
+`Mysqli` adapter only; PDO adapters return `null` for blobs.
+
+## Errors
+
+`Generic::connect()` returns `null` for an empty or unparsable DSN and throws
+`InvalidArgumentException` for an unknown DSN scheme. Connection errors are stored
+in `$db->error` / `$db->errmsg`; the original connection error is preserved on
+subsequent queries.
+
+`DbSimple\Connect` is a lazy wrapper around `Generic::connect()`. Its default error
+handler throws `DbSimple\Exception\DatabaseException`; under `@` it is suppressed and
+the error is only stored. Set a custom handler with `setErrorHandler()` or disable it
+with `setErrorHandler(false)`.
+
+## Tests
+
+```bash
+composer install
+composer test
+composer phpstan
+```
+
+MySQL integration tests are enabled when `DBSIMPLE_MYSQL_HOST`, `DBSIMPLE_MYSQL_USER`,
+`DBSIMPLE_MYSQL_PASS` and `DBSIMPLE_MYSQL_DB` are set; otherwise they are skipped.
+
+## License
+
+LGPL-2.1-or-later. See [LICENSE](LICENSE).

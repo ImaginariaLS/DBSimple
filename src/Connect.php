@@ -2,6 +2,8 @@
 
 namespace DbSimple;
 
+use DbSimple\Exception\DatabaseException;
+
 /**
  * Используйте константу DBSIMPLE_SKIP в качестве подстановочного значения чтобы пропустить опцональный SQL блок.
  */
@@ -28,6 +30,12 @@ if (!defined('DBSIMPLE_PARENT_KEY')) {
  */
 class Connect
 {
+    /**
+     * Error levels that are not suppressible by the @ operator.
+     * Mirrors PHPUnit's detection: under @ only these bits remain set.
+     */
+    private const INSUPPRESSIBLE_LEVELS = E_ERROR | E_PARSE | E_CORE_ERROR
+        | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR;
 
     /** @var Database|null База данных */
     protected $DbSimple;
@@ -47,7 +55,7 @@ class Connect
     /** @var string|null сообщение об ошибке */
     public $errmsg = null;
 
-    /** @var callable|null обработчик ошибок */
+    /** @var callable|false|null обработчик ошибок; false отключает обработчик */
     private $errorHandler = null;
     private $_cachePrefix = '';
     private $_identPrefix = null;
@@ -162,7 +170,7 @@ class Connect
         $this->shema = ucfirst(strtolower($parsed['scheme']));
         $class = Generic::getAdapterClass($parsed['scheme']);
         if (!class_exists($class)) {
-            trigger_error("Error loading database driver " . ucfirst($parsed['scheme']) . ".", E_USER_ERROR);
+            $this->raiseError("Unknown database driver: " . $parsed['scheme'] . ".", $parsed);
             return;
         }
 
@@ -205,33 +213,34 @@ class Connect
      */
     private function raiseError($msg, $info)
     {
-        if ($this->errorHandler === null) {
-            call_user_func(array($this, 'errorHandler'), $msg, $info);
+        if ($this->errorHandler === false) {
             return;
         }
-        if (is_callable($this->errorHandler)) {
-            call_user_func($this->errorHandler, $msg, $info);
+        if ($this->errorHandler === null) {
+            $this->errorHandler($msg, $info);
+            return;
         }
+        call_user_func($this->errorHandler, $msg, $info);
     }
 
     /**
-     * Функция обработки ошибок - стандартный обработчик
-     * Все вызовы без @ прекращают выполнение скрипта
+     * Стандартный обработчик ошибок.
+     *
+     * При активном @-подавлении ничего не делает, иначе бросает DatabaseException.
+     * В PHP 8 оператор @ не сбрасывает error_reporting() в 0, поэтому проверяем
+     * остаток, который не может быть подавлен (как это делает PHPUnit).
      *
      * @param string $msg Сообщение об ошибке
-     * @param array $info Подробная информация о контексте ошибки
+     * @param mixed $info Подробная информация о контексте ошибки
+     * @throws DatabaseException
      */
     public function errorHandler($msg, $info)
     {
-        // Если использовалась @, ничего не делать.
-        if (!error_reporting()) {
+        $suppressed = (error_reporting() & ~self::INSUPPRESSIBLE_LEVELS) === 0;
+        if ($suppressed) {
             return;
         }
-        // Выводим подробную информацию об ошибке.
-        echo "SQL Error: " . $msg . "<br><pre>";
-        print_r($info);
-        echo "</pre>";
-        exit();
+        throw new DatabaseException((string)$msg, is_array($info) ? $info : array());
     }
 
     /**

@@ -10,7 +10,11 @@ class MysqlBlob implements BlobInterface {
     private $blobdata = null;
     private $curSeek = 0;
 
+    /** @var mixed Database reference, kept for backward compatibility. */
+    private $database;
+
     public function __construct(&$database, $blobdata = null) {
+        $this->database = $database;
         $this->blobdata = $blobdata;
         $this->curSeek = 0;
     }
@@ -44,6 +48,15 @@ class MysqlBlob implements BlobInterface {
      */
     public function length() {
         return strlen((string)$this->blobdata);
+    }
+
+    /**
+     * Database reference used when the blob was created.
+     *
+     * @return mixed
+     */
+    public function getDatabase() {
+        return $this->database;
     }
 
 }

@@ -106,6 +106,17 @@ abstract class Database extends LastError implements DatabaseInterface {
     private $_placeholderNoValueFound = false;
 
     /**
+     * Error captured while establishing the connection, if any.
+     *
+     * Kept separately because _query() resets the public error state before
+     * every query; without this, a failed connection would be reported as
+     * "call to a member function on null" by adapters.
+     *
+     * @var array|null
+     */
+    protected $_connectionError = null;
+
+    /**
      * Last executed query (used by adapters for error reporting).
      *
      * @var array|string|null
@@ -283,7 +294,7 @@ abstract class Database extends LastError implements DatabaseInterface {
         } elseif (is_float($s)) {
             // for mysql the point "." is the separator for the decimal point
             // for example, as for "?f" placeholder
-            return str_replace(',', '.', $s);
+            return str_replace(',', '.', (string)$s);
         }
 
         return $this->_performEscape($s, $isIdent);
@@ -521,67 +532,75 @@ abstract class Database extends LastError implements DatabaseInterface {
 
         // Кешер у нас либо null, либо объект с методами load()/save().
         if (!empty($this->attributes['CACHE']) && self::_isCacher($this->_cacher)) {
-
-            $hash = $this->_cachePrefix . md5(serialize($query));
-            // Getting data from cache if possible
-            $qStart = microtime(true);
             try {
-                $rawCache = $this->_cacher->load($hash);
+                $serializedQuery = serialize($query);
             } catch (\Throwable $e) {
-                $rawCache = false;
+                // Closures/resources cannot be serialized: run without cache.
+                $serializedQuery = null;
             }
-            $queryTime = microtime(true) - $qStart;
 
-            $cacheData = (is_string($rawCache) && $rawCache !== '')
-                ? @unserialize($rawCache)
-                : false;
+            if ($serializedQuery !== null) {
+                $hash = $this->_cachePrefix . md5($serializedQuery);
+                // Getting data from cache if possible
+                $qStart = microtime(true);
+                try {
+                    $rawCache = $this->_cacher->load($hash);
+                } catch (\Throwable $e) {
+                    $rawCache = false;
+                }
+                $queryTime = microtime(true) - $qStart;
 
-            $invalCache = (is_array($cacheData) && isset($cacheData['invalCache'])) ? $cacheData['invalCache'] : null;
-            $result = (is_array($cacheData) && array_key_exists('result', $cacheData)) ? $cacheData['result'] : null;
-            $rows = (is_array($cacheData) && array_key_exists('rows', $cacheData)) ? $cacheData['rows'] : false;
+                $cacheData = (is_string($rawCache) && $rawCache !== '')
+                    ? @unserialize($rawCache)
+                    : false;
 
-            $cache_params = $this->attributes['CACHE'];
+                $invalCache = (is_array($cacheData) && isset($cacheData['invalCache'])) ? $cacheData['invalCache'] : null;
+                $result = (is_array($cacheData) && array_key_exists('result', $cacheData)) ? $cacheData['result'] : null;
+                $rows = (is_array($cacheData) && array_key_exists('rows', $cacheData)) ? $cacheData['rows'] : false;
 
-            // Calculating cache time to live
-            $re = '/
-                (?>
-                    ([0-9]+)           #1 - hours
-                h)? [ \t]*
-                (?>
-                    ([0-9]+)           #2 - minutes
-                m)? [ \t]*
-                (?>
-                    ([0-9]+)           #3 - seconds
-                s?)? (,)?
-            /sx';
-            $m = null;
-            preg_match($re, $cache_params, $m);
-            $ttl = (int)(isset($m[3]) ? $m[3] : 0)
-                + (int)(isset($m[2]) ? $m[2] : 0) * 60
-                + (int)(isset($m[1]) ? $m[1] : 0) * 3600;
-            // Cutting out time param - now there are just fields for uniqKey or nothing
-            $cache_params = trim(preg_replace($re, '', $cache_params, 1));
+                $cache_params = $this->attributes['CACHE'];
 
-            $uniq_key = null;
+                // Calculating cache time to live
+                $re = '/
+                    (?>
+                        ([0-9]+)           #1 - hours
+                    h)? [ \t]*
+                    (?>
+                        ([0-9]+)           #2 - minutes
+                    m)? [ \t]*
+                    (?>
+                        ([0-9]+)           #3 - seconds
+                    s?)? (,)?
+                /sx';
+                $m = null;
+                preg_match($re, $cache_params, $m);
+                $ttl = (int)(isset($m[3]) ? $m[3] : 0)
+                    + (int)(isset($m[2]) ? $m[2] : 0) * 60
+                    + (int)(isset($m[1]) ? $m[1] : 0) * 3600;
+                // Cutting out time param - now there are just fields for uniqKey or nothing
+                $cache_params = trim(preg_replace($re, '', $cache_params, 1));
 
-            // UNIQ_KEY calculation
-            if (!empty($cache_params)) {
-                $dummy = null;
-                // There is no need in query, cos' needle in $this->attributes['CACHE']
-                $this->_transformQuery($dummy, 'UNIQ_KEY');
-                $uniq_key = call_user_func(array($this, 'select'), $dummy);
-                $uniq_key = md5(serialize($uniq_key));
-            }
-            // Check TTL? Missing cache entry is always a miss.
-            $ok = is_array($cacheData) && (empty($ttl) || !empty($cacheData));
+                $uniq_key = null;
 
-            // Invalidate cache?
-            if ($ok && $uniq_key === $invalCache) {
-                $this->_logQuery($query);
-                $this->_logQueryStat($queryTime, $fetchTime, $firstFetchTime, $rows);
-            } else {
-                $cache_it = true;
-                $rows = false;
+                // UNIQ_KEY calculation
+                if (!empty($cache_params)) {
+                    $dummy = null;
+                    // There is no need in query, cos' needle in $this->attributes['CACHE']
+                    $this->_transformQuery($dummy, 'UNIQ_KEY');
+                    $uniq_key = call_user_func(array($this, 'select'), $dummy);
+                    $uniq_key = md5(serialize($uniq_key));
+                }
+                // Check TTL? Missing cache entry is always a miss.
+                $ok = is_array($cacheData) && (empty($ttl) || !empty($cacheData));
+
+                // Invalidate cache?
+                if ($ok && $uniq_key === $invalCache) {
+                    $this->_logQuery($query);
+                    $this->_logQueryStat($queryTime, $fetchTime, $firstFetchTime, $rows);
+                } else {
+                    $cache_it = true;
+                    $rows = false;
+                }
             }
         }
 
@@ -708,8 +727,13 @@ abstract class Database extends LastError implements DatabaseInterface {
         $cacheCode = null;
         if ($this->_logger) {
             // Serialize is much faster than placeholder expansion. So use caching.
-            $cacheCode = md5(serialize($queryAndArgs) . '|' . $useNative . '|' . $this->_identPrefix);
-            if (isset($this->_placeholderCache[$cacheCode])) {
+            try {
+                $cacheCode = md5(serialize($queryAndArgs) . '|' . $useNative . '|' . $this->_identPrefix);
+            } catch (\Throwable $e) {
+                // Closures/resources cannot be serialized: skip the cache.
+                $cacheCode = null;
+            }
+            if ($cacheCode !== null && isset($this->_placeholderCache[$cacheCode])) {
                 $queryAndArgs = $this->_placeholderCache[$cacheCode];
                 return;
             }
@@ -907,7 +931,7 @@ abstract class Database extends LastError implements DatabaseInterface {
                 case 'd':
                     return intval($value);
                 case 'f':
-                    return str_replace(',', '.', floatval($value));
+                    return str_replace(',', '.', (string)floatval($value));
             }
             // By default - escape as string.
             return $this->escape($value);
@@ -961,6 +985,19 @@ abstract class Database extends LastError implements DatabaseInterface {
     }
 
     /**
+     * Whether the last placeholder expansion encountered DBSIMPLE_SKIP.
+     *
+     * Wrapped in a method so static analysers do not treat the property as
+     * an immutable local value across the recursive expansion call.
+     *
+     * @return bool
+     */
+    private function _hasNoValueFound()
+    {
+        return $this->_placeholderNoValueFound;
+    }
+
+    /**
      * Разбирает опциональный блок - условие |
      *
      * @param string $block блок, который нужно разобрать
@@ -994,7 +1031,7 @@ abstract class Database extends LastError implements DatabaseInterface {
             $block = $this->_expandPlaceholdersFlow($block);
             // Необходимо пройти все блоки, так как если пропустить оставшиесь,
             // то это нарушит порядок подставляемых значений
-            if ($this->_placeholderNoValueFound == false && $r == '') {
+            if ($r === '' && !$this->_hasNoValueFound()) {
                 $r = ' ' . $block . ' ';
             }
         }
@@ -1012,6 +1049,50 @@ abstract class Database extends LastError implements DatabaseInterface {
             $query = $query[0];
         }
         return parent::_setLastError($code, $msg, $query);
+    }
+
+    /**
+     * Record a connection-time failure and keep it for later queries.
+     *
+     * @param int|string $code
+     * @param string $msg
+     * @param mixed $query
+     * @return false
+     */
+    protected function _failConnection($code, $msg, $query = 'connect')
+    {
+        $this->_setLastError($code, $msg, $query);
+        return $this->_captureConnectionError();
+    }
+
+    /**
+     * Store the current public error array as the connection error.
+     *
+     * @return false
+     */
+    protected function _captureConnectionError()
+    {
+        $this->_connectionError = is_array($this->error) ? $this->error : null;
+        return false;
+    }
+
+    /**
+     * Report that the adapter has no usable connection.
+     *
+     * @param mixed $query
+     * @return false
+     */
+    protected function _noConnection($query = 'query')
+    {
+        if (is_array($this->_connectionError)) {
+            return $this->_setLastError(
+                isset($this->_connectionError['code']) ? $this->_connectionError['code'] : -1,
+                isset($this->_connectionError['message']) ? $this->_connectionError['message'] : 'Database connection is not established',
+                isset($this->_connectionError['query']) ? $this->_connectionError['query'] : $query
+            );
+        }
+
+        return $this->_setLastError(-1, 'Database connection is not established', $query);
     }
 
     /**
@@ -1065,9 +1146,9 @@ abstract class Database extends LastError implements DatabaseInterface {
     /**
      * Converts rowset to key-based array.
      *
-     * @param array $rows   Two-dimensional array of resulting rows.
-     * @param array $ak     List of ARRAY_KEY* field names.
-     * @return array        Transformed array.
+     * @param array $rows       Two-dimensional array of resulting rows.
+     * @param array $arrayKeys  List of ARRAY_KEY* field names.
+     * @return array            Transformed array.
      */
     private function _transformResultToHash(array $rows, array $arrayKeys) {
         $result = array();
