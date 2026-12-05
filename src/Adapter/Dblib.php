@@ -6,7 +6,7 @@ use DbSimple\Database;
 use DbSimple\AdapterInterface;
 use DbSimple\DatabaseInterface;
 use Exception;
-use \PDO;
+use PDO;
 use PDOException;
 
 /**
@@ -14,37 +14,44 @@ use PDOException;
  */
 class Dblib extends Database implements AdapterInterface, DatabaseInterface {
 
-    private $link;
+    /** @var PDO|null */
+    private $link = null;
 
     public function __construct($dsn) {
-        $base = preg_replace('{^/}s', '', $dsn['path']);
-        $dsn['path'] = $base;
+        $this->_dsnParsed = $dsn;
         if (!class_exists('PDO')) {
             return $this->_setLastError("-1", "PDO extension is not loaded", "PDO");
         }
 
+        $base = isset($dsn['path']) ? preg_replace('{^/}s', '', (string)$dsn['path']) : '';
+        $dsn['path'] = $base;
+        $user = isset($dsn['user']) ? $dsn['user'] : '';
+        $pass = isset($dsn['pass']) ? $dsn['pass'] : '';
+
         try {
-            $phpNew = true;
+            $options = array(PDO::ATTR_ERRMODE => PDO::ERRMODE_SILENT);
+
             if (!empty($dsn['socket'])) {
                 // Socket connection
                 $dsnPdo = 'dblib:unix_socket=' . $dsn['socket'] . ';dbname=' . $base;
-                if ($phpNew) {
-                    $dsnPdo .= ';charset=' . (!empty($dsn['enc']) ? $dsn['enc'] : 'utf8');
-                }
-                $this->link = new PDO($dsnPdo, $dsn['user'],$dsn['pass']);
+                $dsnPdo .= ';charset=' . (!empty($dsn['enc']) ? $dsn['enc'] : 'utf8');
+                $this->link = new PDO($dsnPdo, $user, $pass, $options);
             } else if (!empty($dsn['host'])) {
                 // Host connection
-                $dsnPdo = 'dblib:host=' . $dsn['host'] . (empty($dsn['port']) ? '' : ';port=' . $dsn['port']) . ';dbname=' . $base;
-                if ($phpNew) {
-                    $dsnPdo .= ';charset=' . (!empty($dsn['enc']) ? $dsn['enc'] : 'utf8');
-                }
-
-                $this->link = new PDO($dsnPdo, $dsn['user'], $dsn['pass']);
+                $dsnPdo = 'dblib:host=' . $dsn['host']
+                    . (empty($dsn['port']) ? '' : ';port=' . (int)$dsn['port'])
+                    . ';dbname=' . $base;
+                $dsnPdo .= ';charset=' . (!empty($dsn['enc']) ? $dsn['enc'] : 'utf8');
+                $this->link = new PDO($dsnPdo, $user, $pass, $options);
             } else {
                 throw new Exception("Could not find hostname nor socket in DSN string");
             }
         } catch (PDOException $e) {
+            $this->link = null;
             return $this->_setLastError($e->getCode(), $e->getMessage(), 'new PDO');
+        } catch (Exception $e) {
+            $this->link = null;
+            return $this->_setLastError(-1, $e->getMessage(), 'new PDO');
         }
     }
 
@@ -65,7 +72,10 @@ class Dblib extends Database implements AdapterInterface, DatabaseInterface {
      */
     protected function _performEscape($s, $isIdent = false) {
         if (!$isIdent) {
-            return $this->link->quote($s);
+            if (!$this->link) {
+                return "'" . str_replace("'", "''", (string)$s) . "'";
+            }
+            return $this->link->quote((string)$s);
         } else {
             return "`" . str_replace('`', '``', $s) . "`";
         }
@@ -75,21 +85,33 @@ class Dblib extends Database implements AdapterInterface, DatabaseInterface {
      * {@inheritdoc}
      */
     protected function _performTransaction($parameters = null) {
-        return $this->link->beginTransaction();
+        try {
+            return $this->link ? $this->link->beginTransaction() : false;
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'START TRANSACTION');
+        }
     }
 
     /**
      * {@inheritdoc}
      */
     protected function _performCommit() {
-        return $this->link->commit();
+        try {
+            return $this->link ? $this->link->commit() : false;
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'COMMIT');
+        }
     }
 
     /**
      * {@inheritdoc}
      */
     protected function _performRollback() {
-        return $this->link->rollBack();
+        try {
+            return $this->link ? $this->link->rollBack() : false;
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'ROLLBACK');
+        }
     }
 
     /**
@@ -98,7 +120,11 @@ class Dblib extends Database implements AdapterInterface, DatabaseInterface {
     protected function _performQuery($queryMain) {
         $this->_lastQuery = $queryMain;
         $this->_expandPlaceholders($queryMain, false);
-        $p = $this->link->query($queryMain[0]);
+        try {
+            $p = $this->link->query($queryMain[0]);
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), $queryMain[0]);
+        }
         if (!$p) {
             return $this->_setDbError($p, $queryMain[0]);
         }
@@ -126,25 +152,33 @@ class Dblib extends Database implements AdapterInterface, DatabaseInterface {
         switch ($how) {
             // Prepare total calculation (if possible)
             case 'CALC_TOTAL':
-                $m = null;
-                if (preg_match('/^(\s* SELECT)(.*)/six', $queryMain[0], $m)) {
-                    $queryMain[0] = $m[1] . ' SQL_CALC_FOUND_ROWS' . $m[2];
-                }
+                // Not possible for SQL Server: SQL_CALC_FOUND_ROWS is MySQL-only.
                 return true;
 
             // Perform total calculation.
             case 'GET_TOTAL':
-                // Built-in calculation available?
-                $queryMain = array('SELECT FOUND_ROWS()');
+                // SQL Server has no FOUND_ROWS(); wrap the original query.
+                $m = null;
+                if (preg_match('/^\s*SELECT\s+(?:DISTINCT\s+)?(.*?)\s+FROM\s+(.*)$/is', $queryMain[0], $m)) {
+                    $from = preg_replace('/\s+ORDER\s+BY\s+.*$/is', '', $m[2]);
+                    $queryMain = array('SELECT COUNT(*) AS C FROM (' . 'SELECT ' . $m[1] . ' FROM ' . $from . ') AS _dbsimple_cnt');
+                }
                 return true;
         }
 
         return false;
     }
 
+    /**
+     * @param \PDOStatement|false|null $obj
+     * @param string $q
+     * @return false
+     */
     protected function _setDbError($obj, $q) {
-        $info = $obj ? $obj->errorInfo() : $this->link->errorInfo();
-        return $this->_setLastError($info[1], $info[2], $q);
+        $info = $obj ? $obj->errorInfo() : ($this->link ? $this->link->errorInfo() : null);
+        $code = is_array($info) && isset($info[1]) ? $info[1] : -1;
+        $message = is_array($info) && isset($info[2]) ? $info[2] : 'PDO error';
+        return $this->_setLastError($code, $message, $q);
     }
 
     /**

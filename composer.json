@@ -15,8 +15,13 @@
         }
     ],
     "require": {
+        "php": ">=8.2",
         "ext-pdo": "*",
-        "ext-mysqli": "*",
-        "ext-pgsql": "*"
+        "ext-mysqli": "*"
+    },
+    "suggest": {
+        "ext-pdo_mysql": "Required for the Mypdo adapter",
+        "ext-pdo_sqlite": "Required for the Litepdo adapter",
+        "ext-pdo_dblib": "Required for the Dblib adapter"
     }
 }

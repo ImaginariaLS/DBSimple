@@ -103,7 +103,14 @@ abstract class Database extends LastError implements DatabaseInterface {
     private $_logger = null;
     private $_cacher = null;
     private $_placeholderArgs, $_placeholderNativeArgs, $_placeholderCache = array();
-    private $_placeholderNoValueFound;
+    private $_placeholderNoValueFound = false;
+
+    /**
+     * Last executed query (used by adapters for error reporting).
+     *
+     * @var array|string|null
+     */
+    public $_lastQuery = null;
     static $join = array(
         '|' => array('inner' => ' AND ', 'outer' => ') OR (',),
         '&' => array('inner' => ' OR ', 'outer' => ') AND (',),
@@ -119,7 +126,12 @@ abstract class Database extends LastError implements DatabaseInterface {
     /**
      * @var array|false|int|string|null
      */
-    private $_dsnParsed;
+    protected $_dsnParsed = null;
+
+    /**
+     * @var array|null Информация о последнем запросе (аттрибуты)
+     */
+    public $attributes = null;
 
     /**
      * Public methods.
@@ -309,20 +321,35 @@ abstract class Database extends LastError implements DatabaseInterface {
         $prev = $this->_cacher;
 
         if (is_null($cacher)) {
+            $this->_cacher = null;
             return $prev;
         }
 
-        if ($cacher instanceof Zend_Cache_Backend_Interface) {
+        // Cache backend object (Zend_Cache_Backend or any compatible object).
+        if (self::_isCacher($cacher)) {
             $this->_cacher = $cacher;
             return $prev;
         }
 
+        // Plain callable.
         if (is_callable($cacher)) {
             $this->_cacher = new CacherImpl($cacher);
             return $prev;
         }
 
         return $prev;
+    }
+
+    /**
+     * Checks whether the given value looks like a cache backend.
+     *
+     * @param mixed $cacher
+     * @return bool
+     */
+    private static function _isCacher($cacher) {
+        return is_object($cacher)
+            && is_callable(array($cacher, 'load'))
+            && is_callable(array($cacher, 'save'));
     }
 
     /**
@@ -463,19 +490,7 @@ abstract class Database extends LastError implements DatabaseInterface {
      * See parse_url() for details.
      */
     protected function parseDSN($dsn) {
-        if (is_array($dsn)) {
-            return $dsn;
-        }
-        $this->_dsnParsed = parse_url($dsn);
-        if (!$this->_dsnParsed) {
-            return null;
-        }
-        $params = null;
-        if (!empty($this->_dsnParsed['query'])) {
-            parse_str($this->_dsnParsed['query'], $params);
-            $this->_dsnParsed += $params;
-        }
-        $this->_dsnParsed['dsn'] = $dsn;
+        $this->_dsnParsed = Generic::parseDSN($dsn);
         return $this->_dsnParsed;
     }
 
@@ -496,19 +511,34 @@ abstract class Database extends LastError implements DatabaseInterface {
 
         $rows = false;
         $cache_it = false;
-        // Кешер у нас либо null либо соответствует Zend интерфейсу
-        if (!empty($this->attributes['CACHE']) && ($this->_cacher instanceof Zend_Cache_Backend_Interface)) {
+        $result = null;
+        $queryTime = 0.0;
+        $fetchTime = 0.0;
+        $firstFetchTime = 0.0;
+        $ttl = false;
+        $uniq_key = null;
+        $hash = null;
+
+        // Кешер у нас либо null, либо объект с методами load()/save().
+        if (!empty($this->attributes['CACHE']) && self::_isCacher($this->_cacher)) {
 
             $hash = $this->_cachePrefix . md5(serialize($query));
             // Getting data from cache if possible
-            $fetchTime = $firstFetchTime = 0;
             $qStart = microtime(true);
-            $cacheData = unserialize($this->_cacher->load($hash));
+            try {
+                $rawCache = $this->_cacher->load($hash);
+            } catch (\Throwable $e) {
+                $rawCache = false;
+            }
             $queryTime = microtime(true) - $qStart;
 
-            $invalCache = isset($cacheData['invalCache']) ? $cacheData['invalCache'] : null;
-            $result = isset($cacheData['result']) ? $cacheData['result'] : null;
-            $rows = isset($cacheData['rows']) ? $cacheData['rows'] : null;
+            $cacheData = (is_string($rawCache) && $rawCache !== '')
+                ? @unserialize($rawCache)
+                : false;
+
+            $invalCache = (is_array($cacheData) && isset($cacheData['invalCache'])) ? $cacheData['invalCache'] : null;
+            $result = (is_array($cacheData) && array_key_exists('result', $cacheData)) ? $cacheData['result'] : null;
+            $rows = (is_array($cacheData) && array_key_exists('rows', $cacheData)) ? $cacheData['rows'] : false;
 
             $cache_params = $this->attributes['CACHE'];
 
@@ -526,7 +556,9 @@ abstract class Database extends LastError implements DatabaseInterface {
             /sx';
             $m = null;
             preg_match($re, $cache_params, $m);
-            $ttl = (isset($m[3]) ? $m[3] : 0) + (isset($m[2]) ? $m[2] : 0) * 60 + (isset($m[1]) ? $m[1] : 0) * 3600;
+            $ttl = (int)(isset($m[3]) ? $m[3] : 0)
+                + (int)(isset($m[2]) ? $m[2] : 0) * 60
+                + (int)(isset($m[1]) ? $m[1] : 0) * 3600;
             // Cutting out time param - now there are just fields for uniqKey or nothing
             $cache_params = trim(preg_replace($re, '', $cache_params, 1));
 
@@ -537,18 +569,19 @@ abstract class Database extends LastError implements DatabaseInterface {
                 $dummy = null;
                 // There is no need in query, cos' needle in $this->attributes['CACHE']
                 $this->_transformQuery($dummy, 'UNIQ_KEY');
-                $uniq_key = call_user_func(array(&$this, 'select'), $dummy);
+                $uniq_key = call_user_func(array($this, 'select'), $dummy);
                 $uniq_key = md5(serialize($uniq_key));
             }
-            // Check TTL?
-            $ok = empty($ttl) || $cacheData;
+            // Check TTL? Missing cache entry is always a miss.
+            $ok = is_array($cacheData) && (empty($ttl) || !empty($cacheData));
 
             // Invalidate cache?
-            if ($ok && $uniq_key == $invalCache) {
+            if ($ok && $uniq_key === $invalCache) {
                 $this->_logQuery($query);
                 $this->_logQueryStat($queryTime, $fetchTime, $firstFetchTime, $rows);
             } else {
                 $cache_it = true;
+                $rows = false;
             }
         }
 
@@ -582,7 +615,9 @@ abstract class Database extends LastError implements DatabaseInterface {
             $this->_logQueryStat($queryTime, $fetchTime, $firstFetchTime, $rows);
 
             // Prepare BLOB objects if needed.
-            if (is_array($rows) && !empty($this->attributes['BLOB_OBJ'])) {
+            if (is_array($rows) && !empty($this->attributes['BLOB_OBJ'])
+                && (is_resource($result) || is_object($result))
+            ) {
                 $blobFieldNames = $this->_performGetBlobFieldNames($result);
                 foreach ($blobFieldNames as $name) {
                     for ($r = count($rows) - 1; $r >= 0; $r--) {
@@ -595,23 +630,27 @@ abstract class Database extends LastError implements DatabaseInterface {
             $result = $this->_transformResult($rows);
 
             // Storing data in cache
-            if ($cache_it && $this->_cacher) {
-                $this->_cacher->save(
-                    serialize(array(
-                    'invalCache' => $uniq_key,
-                    'result' => $result,
-                    'rows' => $rows
-                    )), $hash, array(), $ttl == 0 ? false : $ttl
-                );
+            if ($cache_it && self::_isCacher($this->_cacher)) {
+                try {
+                    $this->_cacher->save(
+                        serialize(array(
+                            'invalCache' => $uniq_key,
+                            'result' => $result,
+                            'rows' => $rows
+                        )), $hash, array(), $ttl == 0 ? false : $ttl
+                    );
+                } catch (\Throwable $e) {
+                    // Cache is not critical: ignore backend failures.
+                }
             }
         }
         // Count total number of rows if needed.
         if (is_array($result) && $total) {
             $this->_transformQuery($query, 'GET_TOTAL');
-            $total = call_user_func_array(array(&$this, 'selectCell'), $query);
+            $total = call_user_func_array(array($this, 'selectCell'), $query);
         }
 
-        if ($this->_className) {
+        if ($this->_className && is_array($result)) {
             foreach ($result as $k => $v) {
                 $result[$k] = new $this->_className($v);
             }
@@ -638,7 +677,7 @@ abstract class Database extends LastError implements DatabaseInterface {
             case 'GET_ATTRIBUTES':
                 // Extract query attributes.
                 $options = array();
-                $q = $query[0];
+                $q = isset($query[0]) ? (string)$query[0] : '';
                 $m = null;
                 while (preg_match('/^ \s* -- [ \t]+ (\w+): ([^\r\n]+) [\r\n]* /sx', $q, $m)) {
                     $options[$m[1]] = trim($m[2]);
@@ -646,7 +685,7 @@ abstract class Database extends LastError implements DatabaseInterface {
                 }
                 return $options;
             case 'UNIQ_KEY':
-                $q = $this->attributes['CACHE'];
+                $q = isset($this->attributes['CACHE']) ? $this->attributes['CACHE'] : '';
                 $query = array();
                 while (preg_match('/(\w+)\.\w+/sx', $q, $m)) {
                     $query[] = 'SELECT MAX(' . $m[0] . ') AS M, COUNT(*) AS C FROM ' . $m[1];
@@ -734,7 +773,7 @@ abstract class Database extends LastError implements DatabaseInterface {
             )
         }sxS';
         $query = preg_replace_callback(
-            $re, array(&$this, '_expandPlaceholdersCallback'), $query
+            $re, array($this, '_expandPlaceholdersCallback'), $query
         );
         return $query;
     }
@@ -746,7 +785,7 @@ abstract class Database extends LastError implements DatabaseInterface {
     private function _expandPlaceholdersCallback($m) {
         // Placeholder.
         if (!empty($m[3])) {
-            $type = $m[4];
+            $type = isset($m[4]) ? $m[4] : '';
 
             // Idenifier prefix.
             if ($type == '_') {
@@ -883,7 +922,7 @@ abstract class Database extends LastError implements DatabaseInterface {
 
             // Проверка на {?  } - условный блок
             $skip = false;
-            if ($m[2] == '?') {
+            if (isset($m[2]) && $m[2] == '?') {
                 $skip = array_pop($this->_placeholderArgs) === DBSIMPLE_SKIP;
                 $block[0] = ' ';
             }
@@ -1116,7 +1155,7 @@ abstract class Database extends LastError implements DatabaseInterface {
         if (!is_array($firstCell = current($v))) {
             $v = $firstCell;
         } else {
-            array_walk($v, array(&$this, '_shrinkLastArrayDimensionCallback'));
+            array_walk($v, array($this, '_shrinkLastArrayDimensionCallback'));
         }
     }
 
@@ -1126,12 +1165,12 @@ abstract class Database extends LastError implements DatabaseInterface {
      * If $noTrace is true, library caller is not solved (speed improvement).
      */
     protected function _logQuery($query, $noTrace = false) {
-        if (!$this->_logger) {
+        if (!is_callable($this->_logger)) {
             return;
         }
         $this->_expandPlaceholders($query, false);
         $args = array();
-        $args[] = & $this;
+        $args[] = $this;
         $args[] = $query[0];
         $args[] = $noTrace ? null : $this->findLibraryCaller();
         return call_user_func_array($this->_logger, $args);
@@ -1170,11 +1209,18 @@ abstract class Database extends LastError implements DatabaseInterface {
                 $len = 0;
                 $values = array();
                 foreach ($rows[0] as $k => $v) {
-                    $len += strlen($v);
+                    if ($v === null) {
+                        $piece = 'NULL';
+                    } elseif (is_scalar($v)) {
+                        $piece = (string)$v;
+                    } else {
+                        $piece = '[' . gettype($v) . ']';
+                    }
+                    $len += strlen($piece);
                     if ($len > $this->MAX_LOG_ROW_LEN) {
                         break;
                     }
-                    $values[] = $v === null ? 'NULL' : $this->escape($v);
+                    $values[] = $v === null ? 'NULL' : (is_scalar($v) ? $this->escape($v) : $piece);
                 }
                 if ($len <= $this->MAX_LOG_ROW_LEN) {
                     $detailed = "(" . preg_replace("/\r?\n/", "\\n", join(', ', $values)) . ")";

@@ -84,6 +84,21 @@ if (!defined('DBSIMPLE_PARENT_KEY')) {
 class Generic {
 
     /**
+     * Map of DSN schemes to adapter class names (lower case).
+     * Allows legacy/alternative scheme names to work with existing adapters.
+     *
+     * @var array<string,string>
+     */
+    private static $adapterAliases = array(
+        'mysql'    => 'mysqli',
+        'mariadb'  => 'mysqli',
+        'sqlite'   => 'litepdo',
+        'sqlite3'  => 'litepdo',
+        'mssql'    => 'dblib',
+        'sqlsrv'   => 'dblib',
+    );
+
+    /**
      * DbSimple_Generic connect(mixed $dsn)
      *
      * Universal static function to connect ANY database using DSN syntax.
@@ -98,55 +113,96 @@ class Generic {
      * Or you can use old syntax:
      * $dsn = 'mysql://testuser:mypassword@127.0.0.1/testdb';
      *
+     * @param string|array $dsn
+     * @return Database|null
      */
     public static function connect($dsn) {
         // Load database driver and create its instance.
-        $parsed = Generic::parseDSN($dsn);
-        if (!$parsed) {
-            $dummy = null;
-            return $dummy;
+        $parsed = self::parseDSN($dsn);
+        if (!$parsed || empty($parsed['scheme'])) {
+            return null;
         }
-        $class = '\\DbSimple\\Adapter\\' . ucfirst($parsed['scheme']);
+
+        $class = self::getAdapterClass($parsed['scheme']);
         if (!class_exists($class)) {
             trigger_error("Error loading database driver " . ucfirst($parsed['scheme']) . ".", E_USER_ERROR);
             return null;
         }
+
         $object = new $class($parsed);
-        if (isset($parsed['ident_prefix'])) {
-            $object->setIdentPrefix($parsed['ident_prefix']);
+
+        $prefix = isset($parsed['ident_prefix']) ? $parsed['ident_prefix']
+            : (isset($parsed['prefix']) ? $parsed['prefix'] : null);
+        if ($prefix !== null && $prefix !== '') {
+            $object->setIdentPrefix($prefix);
         }
-        $object->setCachePrefix(md5(serialize($parsed['dsn'])));
+
+        $dsnForCache = isset($parsed['dsn']) ? $parsed['dsn'] : $parsed;
+        $object->setCachePrefix(md5(serialize($dsnForCache)));
 
         return $object;
+    }
+
+    /**
+     * Returns the fully qualified adapter class name for a DSN scheme.
+     *
+     * @param string $scheme
+     * @return string
+     */
+    public static function getAdapterClass($scheme) {
+        $scheme = strtolower((string)$scheme);
+        if (isset(self::$adapterAliases[$scheme])) {
+            $scheme = self::$adapterAliases[$scheme];
+        }
+        return '\\DbSimple\\Adapter\\' . ucfirst($scheme);
     }
 
     /**
      * Parse a data source name.
      * See parse_url() for details.
      *
-     * @param $dsn
-     * @return array|false|int|string|null
+     * @param string|array $dsn
+     * @return array|null
      */
     public static function parseDSN($dsn) {
         if (is_array($dsn)) {
+            if (!isset($dsn['dsn'])) {
+                $dsn['dsn'] = $dsn;
+            }
             return $dsn;
         }
+
+        if (!is_string($dsn) || trim($dsn) === '') {
+            return null;
+        }
+        $dsn = trim($dsn);
+
         $parsed = parse_url($dsn);
-        if (!$parsed) {
+        if ($parsed === false || empty($parsed['scheme'])) {
+            // parse_url() fails on DSNs like "litepdo:///var/lib/db.sqlite"
+            $parsed = self::parseDsnManual($dsn);
+        }
+        if (!$parsed || empty($parsed['scheme'])) {
             return null;
         }
 
-        $params = null;
+        $parsed['scheme'] = strtolower($parsed['scheme']);
+
         if (!empty($parsed['query'])) {
             parse_str($parsed['query'], $params);
             $parsed += $params;
         }
 
-        if (empty($parsed['host']) && empty($parsed['socket'])) {
-            // Parse as DBO DSN string
-            $parsedPdo = self::parseDsnPdo($parsed['path']);
-            unset($parsed['path']);
-            $parsed = array_merge($parsed, $parsedPdo);
+        $path = isset($parsed['path']) ? $parsed['path'] : null;
+        if (empty($parsed['host']) && empty($parsed['socket'])
+            && is_string($path) && strpos($path, '=') !== false
+        ) {
+            // Parse as PDO DSN string, e.g. "mysql:unix_socket=...;dbname=...".
+            $parsedPdo = self::parseDsnPdo($path);
+            if ($parsedPdo) {
+                unset($parsed['path']);
+                $parsed = array_merge($parsed, $parsedPdo);
+            }
         }
 
         $parsed['dsn'] = $dsn;
@@ -154,22 +210,88 @@ class Generic {
     }
 
     /**
+     * Minimal fallback parser for DSNs which parse_url() cannot handle
+     * (for example "driver:///absolute/path").
+     *
+     * @param string $dsn
+     * @return array|null
+     */
+    private static function parseDsnManual($dsn) {
+        if (!preg_match('~^([A-Za-z][A-Za-z0-9+.\-]*):(.*)$~s', $dsn, $m)) {
+            return null;
+        }
+
+        $result = array('scheme' => strtolower($m[1]));
+        $rest = $m[2];
+
+        if (strncmp($rest, '//', 2) === 0) {
+            $rest = (string)substr($rest, 2);
+            $slashPos = strpos($rest, '/');
+            $authority = $slashPos === false ? $rest : substr($rest, 0, $slashPos);
+            $rest = $slashPos === false ? '' : substr($rest, $slashPos);
+
+            $atPos = strrpos($authority, '@');
+            if ($atPos !== false) {
+                $userInfo = substr($authority, 0, $atPos);
+                $authority = substr($authority, $atPos + 1);
+                $colonPos = strpos($userInfo, ':');
+                if ($colonPos === false) {
+                    $result['user'] = $userInfo;
+                } else {
+                    $result['user'] = substr($userInfo, 0, $colonPos);
+                    $result['pass'] = substr($userInfo, $colonPos + 1);
+                }
+            }
+
+            if ($authority !== '') {
+                if (preg_match('~^(\[[^\]]+\]|[^:]*)(?::([0-9]+))?$~', $authority, $h)) {
+                    if ($h[1] !== '') {
+                        $result['host'] = $h[1];
+                    }
+                    if (!empty($h[2])) {
+                        $result['port'] = (int)$h[2];
+                    }
+                } else {
+                    $result['host'] = $authority;
+                }
+            }
+        }
+
+        $queryPos = strpos($rest, '?');
+        if ($queryPos !== false) {
+            parse_str(substr($rest, $queryPos + 1), $params);
+            $result += $params;
+            $rest = substr($rest, 0, $queryPos);
+        }
+
+        if ($rest !== '') {
+            $result['path'] = $rest;
+        }
+
+        return $result;
+    }
+
+    /**
      * Parse string as DBO DSN string.
      *
-     * @param $str
+     * @param string $str
      * @return array
      */
     public static function parseDsnPdo($str) {
-        if (substr($str, 0, strlen('mysql:')) == 'mysql:') {
-            $str = substr($str, strlen('mysql:'));
+        if (!is_string($str) || $str === '') {
+            return array();
+        }
+
+        if (strncmp($str, 'mysql:', 6) === 0) {
+            $str = substr($str, 6);
         }
 
         $arr = explode(';', $str);
 
         $result = array();
-        foreach ($arr as $k => $v) {
-            $v = explode('=', $v);
-            if (count($v) == 2) {
+        foreach ($arr as $v) {
+            $v = explode('=', $v, 2);
+            if (count($v) == 2 && $v[0] !== '') {
                 $result[$v[0]] = $v[1];
             }
         }
@@ -182,6 +304,9 @@ class Generic {
         if (isset($result['dbname'])) {
             $result['path'] = $result['dbname'];
             unset($result['dbname']);
+        } elseif (isset($result['file'])) {
+            $result['path'] = $result['file'];
+            unset($result['file']);
         }
 
         if (isset($result['charset'])) {

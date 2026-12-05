@@ -5,13 +5,19 @@ namespace DbSimple;
 /**
  * Используйте константу DBSIMPLE_SKIP в качестве подстановочного значения чтобы пропустить опцональный SQL блок.
  */
-define('DBSIMPLE_SKIP', log(0));
+if (!defined('DBSIMPLE_SKIP')) {
+    define('DBSIMPLE_SKIP', log(0));
+}
 /**
  * Имена специализированных колонок в резальтате,
  * которые используются как ключи в результирующем массиве
  */
-define('DBSIMPLE_ARRAY_KEY', 'ARRAY_KEY');   // hash-based resultset support
-define('DBSIMPLE_PARENT_KEY', 'PARENT_KEY'); // forrest-based resultset support
+if (!defined('DBSIMPLE_ARRAY_KEY')) {
+    define('DBSIMPLE_ARRAY_KEY', 'ARRAY_KEY');   // hash-based resultset support
+}
+if (!defined('DBSIMPLE_PARENT_KEY')) {
+    define('DBSIMPLE_PARENT_KEY', 'PARENT_KEY'); // forrest-based resultset support
+}
 
 /**
  * Класс обертка для DbSimple
@@ -23,10 +29,10 @@ define('DBSIMPLE_PARENT_KEY', 'PARENT_KEY'); // forrest-based resultset support
 class Connect
 {
 
-    /** @var Generic База данных */
+    /** @var Database|null База данных */
     protected $DbSimple;
 
-    /** @var string DSN подключения */
+    /** @var string|array DSN подключения */
     protected $DSN;
 
     /** @var string Тип базы данных */
@@ -35,13 +41,13 @@ class Connect
     /** @var array Что выставить при коннекте */
     protected $init;
 
-    /** @var integer код ошибки */
+    /** @var int|string|null код ошибки */
     public $error = null;
 
-    /** @var string сообщение об ошибке */
+    /** @var string|null сообщение об ошибке */
     public $errmsg = null;
 
-    /** @var callback обработчик ошибок */
+    /** @var callable|null обработчик ошибок */
     private $errorHandler = null;
     private $_cachePrefix = '';
     private $_identPrefix = null;
@@ -52,26 +58,35 @@ class Connect
      * Конструктор только запоминает переданный DSN
      * создание класса и коннект происходит позже
      *
-     * @param string $dsn DSN строка БД
+     * @param string|array $dsn DSN строка БД
      */
     public function __construct($dsn)
     {
         $this->DbSimple = null;
         $this->DSN = $dsn;
         $this->init = array();
-        $this->shema = ucfirst(substr($dsn, 0, strpos($dsn, ':')));
+
+        $scheme = is_array($dsn)
+            ? (isset($dsn['scheme']) ? $dsn['scheme'] : '')
+            : (string)$dsn;
+        $pos = strpos($scheme, ':');
+        $this->shema = ucfirst(strtolower($pos === false ? $scheme : substr($scheme, 0, $pos)));
     }
 
     /**
      * Взять базу из пула коннектов
      *
-     * @param string $dsn DSN строка БД
+     * @param string|array $dsn DSN строка БД
      * @return Connect
      */
     public static function get($dsn)
     {
         static $pool = array();
-        return isset($pool[$dsn]) ? $pool[$dsn] : $pool[$dsn] = new self($dsn);
+        $key = is_array($dsn) ? serialize($dsn) : (string)$dsn;
+        if (!isset($pool[$key])) {
+            $pool[$key] = new self($dsn);
+        }
+        return $pool[$key];
     }
 
     /**
@@ -85,14 +100,25 @@ class Connect
     }
 
     /**
+     * Alias for getShema() with correct spelling.
+     *
+     * @return string
+     */
+    public function getSchema()
+    {
+        return $this->shema;
+    }
+
+    /**
      * Коннект при первом запросе к базе данных
      */
     public function __call($method, $params)
     {
+        $this->initConnection();
         if ($this->DbSimple === null) {
-            $this->connect($this->DSN);
+            return null;
         }
-        return call_user_func_array(array(&$this->DbSimple, $method), $params);
+        return call_user_func_array(array($this->DbSimple, $method), $params);
     }
 
     /**
@@ -101,38 +127,51 @@ class Connect
      */
     public function selectPage(&$total, $query)
     {
+        $this->initConnection();
         if ($this->DbSimple === null) {
-            $this->connect($this->DSN);
+            $total = false;
+            return null;
         }
         $args = func_get_args();
         $args[0] = &$total;
-        return call_user_func_array(array(&$this->DbSimple, 'selectPage'), $args);
+        return call_user_func_array(array($this->DbSimple, 'selectPage'), $args);
+    }
+
+    /**
+     * Ленивая инициализация соединения.
+     */
+    private function initConnection()
+    {
+        if ($this->DbSimple === null) {
+            $this->connect($this->DSN);
+        }
     }
 
     /**
      * Подключение к базе данных
-     * @param string $dsn DSN строка БД
+     * @param string|array $dsn DSN строка БД
      */
     public function connect($dsn)
     {
         $parsed = $this->parseDSN($dsn);
-        if (!$parsed) {
-            $this->errorHandler('Ошибка разбора строки DSN', [$dsn]);
+        if (!$parsed || empty($parsed['scheme'])) {
+            $this->raiseError('Ошибка разбора строки DSN', $dsn);
+            return;
         }
-        if (!isset($parsed['scheme'])) {
-            $this->errorHandler('Невозможно загрузить драйвер базы данных', $parsed);
-        }
-        $this->shema = ucfirst($parsed['scheme']);
-        $class = '\\DbSimple\\Adapter\\' . $this->shema;
+
+        $this->shema = ucfirst(strtolower($parsed['scheme']));
+        $class = Generic::getAdapterClass($parsed['scheme']);
         if (!class_exists($class)) {
             trigger_error("Error loading database driver " . ucfirst($parsed['scheme']) . ".", E_USER_ERROR);
-            return null;
+            return;
         }
 
         $this->DbSimple = new $class($parsed);
         $this->errmsg = &$this->DbSimple->errmsg;
         $this->error = &$this->DbSimple->error;
-        $prefix = isset($parsed['prefix']) ? $parsed['prefix'] : ($this->_identPrefix ? $this->_identPrefix : false);
+
+        $prefix = isset($parsed['prefix']) ? $parsed['prefix']
+            : (isset($parsed['ident_prefix']) ? $parsed['ident_prefix'] : $this->_identPrefix);
         if ($prefix) {
             $this->DbSimple->setIdentPrefix($prefix);
         }
@@ -145,13 +184,34 @@ class Connect
         if ($this->_logger) {
             $this->DbSimple->setLogger($this->_logger);
         }
-        $this->DbSimple->setErrorHandler($this->errorHandler !== null ? $this->errorHandler : array(&$this, 'errorHandler'));
+
+        $this->DbSimple->setErrorHandler(
+            $this->errorHandler !== null ? $this->errorHandler : array($this, 'errorHandler')
+        );
+
         //выставление переменных
         foreach ($this->init as $query) {
-            call_user_func_array(array(&$this->DbSimple, 'query'), $query);
+            call_user_func_array(array($this->DbSimple, 'query'), $query);
         }
 
         $this->init = array();
+    }
+
+    /**
+     * Вызывает текущий обработчик ошибок, либо стандартный.
+     *
+     * @param string $msg
+     * @param mixed $info
+     */
+    private function raiseError($msg, $info)
+    {
+        if ($this->errorHandler === null) {
+            call_user_func(array($this, 'errorHandler'), $msg, $info);
+            return;
+        }
+        if (is_callable($this->errorHandler)) {
+            call_user_func($this->errorHandler, $msg, $info);
+        }
     }
 
     /**
@@ -168,7 +228,7 @@ class Connect
             return;
         }
         // Выводим подробную информацию об ошибке.
-        echo "SQL Error: $msg<br><pre>";
+        echo "SQL Error: " . $msg . "<br><pre>";
         print_r($info);
         echo "</pre>";
         exit();
@@ -183,9 +243,10 @@ class Connect
     {
         $args = func_get_args();
         if ($this->DbSimple !== null) {
-            return call_user_func_array(array(&$this->DbSimple, 'query'), $args);
+            return call_user_func_array(array($this->DbSimple, 'query'), $args);
         }
         $this->init[] = $args;
+        return null;
     }
 
     /**
@@ -194,10 +255,10 @@ class Connect
      * - сообщение об ошибке
      * - массив (код, сообщение, запрос, контекст)
      *
-     * @param callback|null|false $handler обработчик ошибок
+     * @param callable|null|false $handler обработчик ошибок
      * <br>  null - по умолчанию
      * <br>  false - отключен
-     * @return callback|null|false предыдущий обработчик
+     * @return callable|null|false предыдущий обработчик
      */
     public function setErrorHandler($handler)
     {
@@ -225,11 +286,11 @@ class Connect
     }
 
     /**
-     * callback setCacher(callback $cacher)
+     * callback setCacher(callback|object $cacher)
      * Set cache mechanism called during each query if specified.
      * Returns previous handler.
      */
-    public function setCacher(Zend_Cache_Backend_Interface $cacher = null)
+    public function setCacher($cacher = null)
     {
         $prev = $this->_cacher;
         $this->_cacher = $cacher;
@@ -274,8 +335,8 @@ class Connect
     /**
      * Разбирает строку DSN в массив параметров подключения к базе
      *
-     * @param string $dsn строка DSN для разбора
-     * @return array Параметры коннекта
+     * @param string|array $dsn строка DSN для разбора
+     * @return array|null Параметры коннекта
      */
     protected function parseDSN($dsn)
     {

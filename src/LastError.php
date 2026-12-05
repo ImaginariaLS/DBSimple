@@ -11,7 +11,7 @@ abstract class LastError {
     public $error = null;
     public $errmsg = null;
     private $errorHandler = null;
-    private $ignoresInTraceRe = 'DbSimple\\.*::.* | call_user_func.*';
+    private $ignoresInTraceRe = 'DbSimple.*::.* | call_user_func.*';
 
     /**
      * abstract void _logQuery($query)
@@ -37,6 +37,7 @@ abstract class LastError {
         if (($t = $this->findLibraryCaller())) {
             $context = (isset($t['file']) ? $t['file'] : '?') . ' line ' . (isset($t['line']) ? $t['line'] : '?');
         }
+        $msg = (string)$msg;
         $this->error = array(
             'code' => $code,
             'message' => rtrim($msg),
@@ -66,7 +67,7 @@ abstract class LastError {
         $this->errorHandler = $handler;
         // In case of setting first error handler for already existed
         // error - call the handler now (usual after connect()).
-        if (!$prev && $this->error && $this->errorHandler) {
+        if (!$prev && $this->error && is_callable($this->errorHandler)) {
             call_user_func($this->errorHandler, $this->errmsg, $this->error);
         }
         return $prev;
@@ -87,10 +88,7 @@ abstract class LastError {
      * Used in debug purposes (query logging etc.).
      */
     public function findLibraryCaller() {
-        $caller = call_user_func(
-            array(&$this, 'debug_backtrace_smart'), $this->ignoresInTraceRe, true
-        );
-        return $caller;
+        return $this->debug_backtrace_smart($this->ignoresInTraceRe, true);
     }
 
     /**
@@ -104,7 +102,7 @@ abstract class LastError {
      * @version 2.03
      */
     private function debug_backtrace_smart($ignoresRe = null, $returnCaller = false) {
-        $trace = debug_backtrace();
+        $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS);
 
         if ($ignoresRe !== null) {
             $ignoresRe = "/^(?>{$ignoresRe})$/six";
@@ -121,8 +119,8 @@ abstract class LastError {
             $next = isset($trace[$i + 1]) ? $trace[$i + 1] : null;
 
             // Dummy frame before call_user_func* frames.
-            if (!isset($t['file'])) {
-                $t['over_function'] = $trace[$i + 1]['function'];
+            if (!isset($t['file']) && $next !== null) {
+                $t['over_function'] = isset($trace[$i + 1]['function']) ? $trace[$i + 1]['function'] : null;
                 $t = $t + $trace[$i + 1];
                 $trace[$i + 1] = null; // skip call_user_func on next iteration
                 $next = isset($trace[$i + 2]) ? $trace[$i + 2] : null; // Correct Next frame.

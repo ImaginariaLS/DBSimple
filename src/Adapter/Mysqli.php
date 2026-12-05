@@ -2,7 +2,6 @@
 
 namespace DbSimple\Adapter;
 
-use DbSimple\Adapter\MysqliBlob;
 use DbSimple\Database;
 use DbSimple\AdapterInterface;
 use DbSimple\DatabaseInterface;
@@ -30,7 +29,15 @@ use DbSimple\DatabaseInterface;
  */
 class Mysqli extends Database implements AdapterInterface, DatabaseInterface
 {
-    public $link;
+    /**
+     * SQL mode applied to the session by default.
+     * Can be overridden or disabled with DSN parameter "sql_mode"
+     * (use sql_mode=off to keep the server default).
+     */
+    const DEFAULT_SQL_MODE = 'STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,NO_ENGINE_SUBSTITUTION';
+
+    /** @var \mysqli|null */
+    public $link = null;
 
     /**
      * constructor(string $dsn)
@@ -38,37 +45,76 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
      */
     public function __construct($dsn)
     {
-        if (!is_callable("mysqli_connect")) {
-            return $this->_setLastError("-1", "MySQLi extension is not loaded", "mysqli_connect");
+        $this->_dsnParsed = $dsn;
+        if (!is_callable('mysqli_connect')) {
+            return $this->_setLastError('-1', 'MySQLi extension is not loaded', 'mysqli_connect');
         }
 
-        if (!empty($dsn["persist"])) {
-            if (version_compare(PHP_VERSION, '5.3') < 0) {
-                return $this->_setLastError("-1", "Persistent connections in MySQLi is allowable since PHP 5.3", "mysqli_connect");
+        $host = isset($dsn['host']) ? $dsn['host'] : null;
+        if (!empty($dsn['persist']) && $host !== null && $host !== '') {
+            $host = 'p:' . $host;
+        }
+
+        $user = (isset($dsn['user']) && $dsn['user'] !== '') ? $dsn['user'] : 'root';
+        $pass = isset($dsn['pass']) ? $dsn['pass'] : '';
+        $db = isset($dsn['path']) ? preg_replace('{^/}s', '', $dsn['path']) : '';
+        $port = !empty($dsn['port']) ? (int)$dsn['port'] : null;
+
+        try {
+            if (!empty($dsn['socket'])) {
+                // Socket connection
+                $this->link = @mysqli_connect(null, $user, $pass, $db, null, $dsn['socket']);
+            } elseif ($host !== null && $host !== '') {
+                // Host connection
+                $this->link = @mysqli_connect($host, $user, $pass, $db, $port);
             } else {
-                $dsn["host"] = "p:" . $dsn["host"];
+                return $this->_setLastError('-1', 'Could not find hostname nor socket in DSN string', 'mysqli_connect');
             }
+        } catch (\Throwable $e) {
+            // PHP >= 8.1 throws in the default MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT mode.
+            $this->link = null;
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'mysqli_connect');
         }
 
-        if (isset($dsn['socket'])) {
-            // Socket connection
-            $this->link = mysqli_connect(
-                null, empty($dsn['user']) ? 'root' : $dsn['user'], empty($dsn['pass']) ? '' : $dsn['pass'], preg_replace('{^/}s', '', $dsn['path']), null, $dsn['socket']
-            );
-        } else if (isset($dsn['host'])) {
-            // Host connection
-            $this->link = mysqli_connect(
-                $dsn['host'], empty($dsn['user']) ? 'root' : $dsn['user'], empty($dsn['pass']) ? '' : $dsn['pass'], preg_replace('{^/}s', '', $dsn['path']), empty($dsn['port']) ? null : $dsn['port']
-            );
-        } else {
+        if (!$this->link instanceof \mysqli) {
             return $this->_setDbError('mysqli_connect()');
         }
         $this->_resetLastError();
-        if (!$this->link) {
-            return $this->_setDbError('mysqli_connect()');
+
+        $charset = !empty($dsn['enc']) ? $dsn['enc'] : 'UTF8';
+        try {
+            mysqli_set_charset($this->link, $charset);
+        } catch (\Throwable $e) {
+            $this->_setLastError($e->getCode(), $e->getMessage(), 'mysqli_set_charset()');
         }
 
-        mysqli_set_charset($this->link, isset($dsn['enc']) ? $dsn['enc'] : 'UTF8');
+        $this->_applySqlMode($dsn);
+    }
+
+    /**
+     * Applies sql_mode to the current session only.
+     * SET GLOBAL (used by the previous revision) required SUPER privilege and
+     * did not affect the current connection at all.
+     *
+     * @param array $dsn
+     */
+    private function _applySqlMode($dsn)
+    {
+        if (array_key_exists('sql_mode', $dsn)) {
+            $mode = $dsn['sql_mode'];
+            if ($mode === null || $mode === false || $mode === '' || $mode === '0' || strtolower((string)$mode) === 'off') {
+                return;
+            }
+        } else {
+            $mode = self::DEFAULT_SQL_MODE;
+        }
+
+        $sql = "SET SESSION sql_mode='" . str_replace("'", "''", (string)$mode) . "'";
+        try {
+            @mysqli_query($this->link, $sql);
+        } catch (\Throwable $e) {
+            // Non-fatal: the server may restrict sql_mode changes.
+        }
     }
 
     /**
@@ -77,7 +123,11 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
     protected function _performEscape($s, $isIdent = false)
     {
         if (!$isIdent) {
-            return "'" . mysqli_real_escape_string($this->link, $s) . "'";
+            // No live connection (connect failed): escape without the server.
+            if (!$this->link instanceof \mysqli) {
+                return "'" . str_replace(array('\\', "'"), array('\\\\', "\\'"), (string)$s) . "'";
+            }
+            return "'" . mysqli_real_escape_string($this->link, (string)$s) . "'";
         } else {
             return "`" . str_replace('`', '``', $s) . "`";
         }
@@ -86,9 +136,9 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
     /**
      * {@inheritdoc}
      */
-    protected function _performNewBlob($blobid = null)
+    protected function _performNewBlob($id = null)
     {
-        return new MysqliBlob($this, $blobid);
+        return new MysqliBlob($this, $id);
     }
 
     /**
@@ -98,11 +148,20 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
     {
         $allFields = mysqli_fetch_fields($result);
         $blobFields = array();
+        $blobTypes = array(
+            MYSQLI_TYPE_TINY_BLOB,
+            MYSQLI_TYPE_MEDIUM_BLOB,
+            MYSQLI_TYPE_LONG_BLOB,
+            MYSQLI_TYPE_BLOB,
+        );
 
         if (!empty($allFields)) {
             foreach ($allFields as $field) {
-                if (stripos($field["type"], "BLOB") !== false) {
-                    $blobFields[] = $field["name"];
+                // PHP 8: mysqli_fetch_fields() returns objects, not arrays.
+                $type = is_object($field) ? (int)$field->type : (int)($field['type'] ?? 0);
+                $name = is_object($field) ? (string)$field->name : (string)($field['name'] ?? '');
+                if (in_array($type, $blobTypes, true)) {
+                    $blobFields[] = $name;
                 }
             }
         }
@@ -127,10 +186,10 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
      */
     protected function _performTransaction($parameters = null)
     {
-        if (function_exists('mysqli_begin_transaction')) {
+        try {
             return mysqli_begin_transaction($this->link);
-        } else {
-            return mysqli_autocommit($this->link, false);
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'START TRANSACTION');
         }
     }
 
@@ -139,7 +198,11 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
      */
     protected function _performCommit()
     {
-        return mysqli_commit($this->link);
+        try {
+            return mysqli_commit($this->link);
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'COMMIT');
+        }
     }
 
     /**
@@ -147,7 +210,11 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
      */
     protected function _performRollback()
     {
-        return mysqli_rollback($this->link);
+        try {
+            return mysqli_rollback($this->link);
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'ROLLBACK');
+        }
     }
 
     /**
@@ -182,7 +249,11 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
     {
         $this->_lastQuery = $queryMain;
         $this->_expandPlaceholders($queryMain, false);
-        $result = mysqli_query($this->link, $queryMain[0]);
+        try {
+            $result = mysqli_query($this->link, $queryMain[0]);
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), $queryMain[0]);
+        }
         if ($result === false) {
             return $this->_setDbError($queryMain[0]);
         }
@@ -202,19 +273,31 @@ class Mysqli extends Database implements AdapterInterface, DatabaseInterface
      */
     protected function _performFetch($result)
     {
-        $row = mysqli_fetch_assoc($result);
-        if (mysqli_error($this->link)) {
-            return $this->_setDbError($this->_lastQuery);
+        try {
+            $row = mysqli_fetch_assoc($result);
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), $this->_lastQuery);
         }
-        if ($row === false) {
+        if ($row === false || $row === null) {
+            if ($this->link instanceof \mysqli && mysqli_errno($this->link)) {
+                return $this->_setDbError($this->_lastQuery);
+            }
             return null;
         }
         return $row;
     }
 
-    protected function _setDbError($query)
+    /**
+     * @param string|array $query
+     * @param \Throwable|null $exception
+     * @return false
+     */
+    protected function _setDbError($query, $exception = null)
     {
-        if ($this->link) {
+        if ($exception instanceof \Throwable) {
+            return $this->_setLastError($exception->getCode(), $exception->getMessage(), $query);
+        }
+        if ($this->link instanceof \mysqli) {
             return $this->_setLastError(mysqli_errno($this->link), mysqli_error($this->link), $query);
         } else {
             return $this->_setLastError(mysqli_connect_errno(), mysqli_connect_error(), $query);

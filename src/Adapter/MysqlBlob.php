@@ -19,9 +19,10 @@ class MysqlBlob implements BlobInterface {
      * {@inheritdoc}
      */
     public function read($len) {
+        $data = (string)$this->blobdata;
         $p = $this->curSeek;
-        $this->curSeek = min($this->curSeek + $len, strlen($this->blobdata));
-        return substr($this->blobdata, $p, $len);
+        $this->curSeek = min($this->curSeek + (int)$len, strlen($data));
+        return substr($data, $p, (int)$len);
     }
 
     /**
@@ -42,7 +43,7 @@ class MysqlBlob implements BlobInterface {
      * {@inheritdoc}
      */
     public function length() {
-        return strlen($this->blobdata);
+        return strlen((string)$this->blobdata);
     }
 
 }

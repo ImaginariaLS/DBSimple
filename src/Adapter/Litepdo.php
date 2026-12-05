@@ -30,27 +30,43 @@ use PDOException;
  */
 class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
 
-    private $link;
+    /** @var PDO|null */
+    private $link = null;
 
     public function __construct($dsn) {
+        $this->_dsnParsed = $dsn;
         if (!class_exists('PDO')) {
             return $this->_setLastError("-1", "PDO extension is not loaded", "PDO");
         }
 
-        try {
-            $this->link = new PDO('sqlite:' . $dsn['path']);
-        } catch (PDOException $e) {
-            $this->_setLastError($e->getCode(), $e->getMessage(), 'new PDO');
+        $path = isset($dsn['path']) ? (string)$dsn['path'] : '';
+        if ($path === '') {
+            return $this->_setLastError(-1, "SQLite database path is empty", "new PDO");
         }
-        $this->link->exec('SET NAMES ' . (isset($dsn['enc']) ? $dsn['enc'] : 'UTF8'));
+
+        try {
+            $this->link = new PDO('sqlite:' . $path, null, null, array(
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_SILENT,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            ));
+        } catch (PDOException $e) {
+            $this->link = null;
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'new PDO');
+        }
+
+        // SQLite has no SET NAMES statement; it is always UTF-8.
     }
 
     public function createFunction($function_name, $callback, $num_args) {
-        return $this->link->sqliteCreateFunction($function_name, $callback, $num_args);
+        return $this->link
+            ? $this->link->sqliteCreateFunction($function_name, $callback, $num_args)
+            : false;
     }
 
     public function createAggregate($function_name, $step_func, $finalize_func, $num_args) {
-        return $this->link->CreateAggregate($function_name, $step_func, $finalize_func, $num_args);
+        return $this->link
+            ? $this->link->sqliteCreateAggregate($function_name, $step_func, $finalize_func, $num_args)
+            : false;
     }
 
     /**
@@ -70,7 +86,10 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
      */
     protected function _performEscape($s, $isIdent = false) {
         if (!$isIdent) {
-            return $this->link->quote($s);
+            if (!$this->link) {
+                return "'" . str_replace("'", "''", (string)$s) . "'";
+            }
+            return $this->link->quote((string)$s);
         } else {
             return "`" . str_replace('`', '``', $s) . "`";
         }
@@ -80,21 +99,33 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
      * {@inheritdoc}
      */
     protected function _performTransaction($parameters = null) {
-        return $this->link->beginTransaction();
+        try {
+            return $this->link ? $this->link->beginTransaction() : false;
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'START TRANSACTION');
+        }
     }
 
     /**
      * {@inheritdoc}
      */
     protected function _performCommit() {
-        return $this->link->commit();
+        try {
+            return $this->link ? $this->link->commit() : false;
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'COMMIT');
+        }
     }
 
     /**
      * {@inheritdoc}
      */
     protected function _performRollback() {
-        return $this->link->rollBack();
+        try {
+            return $this->link ? $this->link->rollBack() : false;
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), 'ROLLBACK');
+        }
     }
 
     /**
@@ -103,7 +134,11 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
     protected function _performQuery($queryMain) {
         $this->_lastQuery = $queryMain;
         $this->_expandPlaceholders($queryMain, false);
-        $p = $this->link->query($queryMain[0]);
+        try {
+            $p = $this->link->query($queryMain[0]);
+        } catch (\Throwable $e) {
+            return $this->_setLastError($e->getCode(), $e->getMessage(), $queryMain[0]);
+        }
         if (!$p) {
             return $this->_setDbError($p, $queryMain[0]);
         }
@@ -148,7 +183,8 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
                 $m = null;
                 if (preg_match($re, $queryMain[0], $m)) {
                     $queryMain[0] = $m[1] . $this->_fieldList2Count($m[2]) . " AS C" . $m[3];
-                    $skipTail = substr_count($m[4] . $m[5], '?');
+                    $tail = (isset($m[4]) ? $m[4] : '') . (isset($m[5]) ? $m[5] : '');
+                    $skipTail = substr_count($tail, '?');
                     if ($skipTail) {
                         array_splice($queryMain, -$skipTail);
                     }
@@ -159,9 +195,16 @@ class Litepdo extends Database implements AdapterInterface, DatabaseInterface {
         return false;
     }
 
+    /**
+     * @param \PDOStatement|false|null $obj
+     * @param string $q
+     * @return false
+     */
     protected function _setDbError($obj, $q) {
-        $info = $obj ? $obj->errorInfo() : $this->link->errorInfo();
-        return $this->_setLastError($info[1], $info[2], $q);
+        $info = $obj ? $obj->errorInfo() : ($this->link ? $this->link->errorInfo() : null);
+        $code = is_array($info) && isset($info[1]) ? $info[1] : -1;
+        $message = is_array($info) && isset($info[2]) ? $info[2] : 'PDO error';
+        return $this->_setLastError($code, $message, $q);
     }
 
     /**
